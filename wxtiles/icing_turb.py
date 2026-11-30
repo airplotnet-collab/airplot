@@ -27,10 +27,15 @@ humidity and lift interpolated between the levels):
         CLR  - large drops / SLD:
                FZRA / PL: a warm layer aloft (> +1 C) over a sub-zero surface with precipitation (>= 0.3 mm in 3 h), under
                           a cloud layer with ice (top -10 C or colder) - snow that melts (2026-11-22)
-                          -> SEV CLR from the surface to the top of the warm layer
+                          -> SEV CLR from the surface to the top of the warm layer when it is FZRA: the warm layer above
+                             +3 C (the snow melts fully) and no cold layer under it that refreezes the drops (T -10 C or
+                             colder, or below -6 C all the way up from the ground through 2,500 ft);
+                             MOD CLR when it is PL: +1 to +3 C (the snow only partly melts) or refrozen (2026-11-29, CN's
+                             precip-typing note)
                FZDZ: a low stratus layer (base under 6,500 ft above the ground, under 8,000 ft deep) with its top warmer
                      than -10 C, mostly below 0 C, and light precipitation (0.1 - 2 mm in 3 h), with no cloud layer
-                     anywhere in the column holding ice (top -10 C or colder: seeder-feeder snow) (2026-11-22)
+                     holding ice (top -10 C or colder: seeder-feeder snow) less than 5,000 ft above its top (2026-11-22;
+                     2026-11-29: the 5,000 ft gap - further up, the snow sublimates in the drier air between, CN's note)
                      -> MOD CLR through the layer (from the surface when it is below 0 C there); SEV CLR when a warm
                      layer aloft or >= 1 mm in 3 h comes with it (freezing precipitation at a warm front) (2026-11-23)
                CB:  CAPE >= 1000 J/kg with precipitation -> SEV CLR from the freezing level to the -40 C level or the
@@ -73,7 +78,7 @@ ICG = dict(
     share=0.5, cold=0.5, depth_mod=1500 * FT, depth_sev=5000 * FT, warm_top=-16.0, icing_score=0.6, main_score=0.45,
     lift_mod=4.0, lift_cold=0.5, lift_sev=13.0, frac10_sev=0.5, etcu_depth=2000.0, etcu_grad=0.5,
     rime_depth=4000 * FT, rime_t=-10.0, conv=100.0, tcu=300.0, cb=1000.0, precip=0.3,
-    fzdz_top=-10.0, fzdz_lo=0.1, fzdz_hi=2.0, fzdz_depth=8000 * FT, low_agl=1981.0, oro_fade=3000.0,
+    fzdz_top=-10.0, fzdz_lo=0.1, fzdz_hi=2.0, fzdz_depth=8000 * FT, seed_gap=5000 * FT, pl_warm=3.0, pl_cold=-10.0, pl_cold6=-6.0, pl_depth=2500 * FT, low_agl=1981.0, oro_fade=3000.0,
 )
 
 # the pressure-level fields this needs (for the download list)
@@ -229,8 +234,9 @@ def icing(L, elev, t2, cape, tp3, sf3, lcc, mcc, lat, res_deg):
         if fzdz.any(): pend.append((fzdz, np.where(t2 <= 0, elev, np.where(ok, lo, 0)), np.where(ok, st["ct"], 0)))
         icy = m & np.isfinite(st["ct"]) & (ttop <= c["fzdz_top"])
         iceany[...] = iceany | icy; icetop[...] = np.where(icy, np.maximum(icetop, st["ct"]), icetop)
+        if icy.any(): icyb.append((icy, st["cb"].copy()))   # (2026-11-29) the ice layer's base, for the seeder-feeder gap
 
-    pend = []; iceany = np.zeros(shape, bool); icetop = np.full(shape, -np.inf, np.float32)   # (2026-11-22) cloud layers with ice
+    pend = []; icyb = []; iceany = np.zeros(shape, bool); icetop = np.full(shape, -np.inf, np.float32)   # (2026-11-22) cloud layers with ice
     anycloud = np.zeros(shape, bool); c10 = np.zeros(shape, bool); liftice = np.full(shape, -99.0, np.float32)
     for z in zs:
         # interpolate the levels to the height z
@@ -265,7 +271,9 @@ def icing(L, elev, t2, cape, tp3, sf3, lcc, mcc, lat, res_deg):
     # heavier precipitation (>= 1 mm in 3 h) - freezing precipitation at a warm front, the GFA's "SEV CLR DUE FZ PCPN"
     wn_any = np.isfinite(warm_nose(L, elev, t2))
     for fzdz, lo_, hi_ in pend:
-        f = fzdz & ~iceany
+        seed = np.zeros(shape, bool)   # (2026-11-29, CN) an ice layer less than 5,000 ft above this layer's top: its snow falls in
+        for icy, cb in icyb: seed |= icy & (cb >= hi_ - 1.0) & (cb - hi_ < c["seed_gap"])
+        f = fzdz & ~seed
         put(np.where(f, np.where(wn_any | (tp >= 1.0), 3, 2), 0), 2, lo_, hi_)   # (2026-11-23, CN) MOD CLR, as the GFA ("MX / CLR DUE FZDZ"); SEV is for FZRA
 
     # --- convection: TCU (MOD CLR, freezing level to -10 C) and CB (SEV CLR, freezing level to -40 C / the CB top)
@@ -288,7 +296,11 @@ def icing(L, elev, t2, cape, tp3, sf3, lcc, mcc, lat, res_deg):
     # with ice to melt: a cloud layer whose top is -10 C or colder, the warm layer below that top
     wz = warm_nose(L, elev, t2, icetop)
     fz = np.isfinite(wz) & pr & iceany
-    put(np.where(fz, 3, 0), 2, np.where(fz, elev, 0), np.where(fz, np.nan_to_num(wz), 0))
+    # (2026-11-29, CN's precip-typing note) FZRA (SEV) only when the snow melts fully (warm layer above +3 C) and is not
+    # refrozen under it; else ice pellets (MOD CLR - a PL / FZRA mix)
+    tmax, tmin_c, cold6 = warm_detail(L, elev, t2, icetop)
+    pl = (tmax <= c["pl_warm"]) | (tmin_c <= c["pl_cold"]) | cold6
+    put(np.where(fz, np.where(pl, 2, 3), 0), 2, np.where(fz, elev, 0), np.where(fz, np.nan_to_num(wz), 0))
 
     code = np.where(best > 0, best + 4 * btyp, 0)
     base = np.where(best > 0, np.maximum(bb, 0) * M2HFT, 0); top = np.where(best > 0, bt * M2HFT, 0)
@@ -304,6 +316,23 @@ def warm_nose(L, elev, t2, below=None):
     warm = above & (T > 1.0)
     topz = np.where(warm, Z, -np.inf).max(axis=0)
     return np.where((t2 < 0) & np.isfinite(topz), topz, np.nan).astype(np.float32)
+
+
+def warm_detail(L, elev, t2, below):
+    """(2026-11-29) for a warm layer aloft (the levels above the ground, under the ice cloud's top): its warmest (C), the
+    coldest level between the ground and it (C, with the 2 m air), and whether it is below -6 C all the way from the ground
+    through 2,500 ft (750 m) under the warm layer (deep enough to refreeze melted drops). nan / False where there is none."""
+    c = ICG
+    T = np.stack([L[("t", p)] for p in ILEV]); Z = np.stack([L[("gh", p)] for p in ILEV])
+    above = (Z > (elev + 150.0)[None]) & (Z < below[None])
+    warm = above & (T > 1.0)
+    tmax = np.where(warm, T, -np.inf).max(axis=0)
+    zb = np.where(warm, Z, np.inf).min(axis=0)   # the bottom (lowest warm level)
+    under = (Z > (elev + 50.0)[None]) & (Z < zb[None])
+    tmin = np.minimum(np.where(under, T, np.inf).min(axis=0), t2)
+    allc = np.where(under, T < c["pl_cold6"], True).all(axis=0) & (t2 < c["pl_cold6"])
+    cold6 = allc & np.isfinite(zb) & (zb - elev >= c["pl_depth"])
+    return (np.where(np.isfinite(tmax), tmax, np.nan).astype(np.float32), np.where(np.isfinite(zb), tmin, np.nan).astype(np.float32), cold6)
 
 
 def freezing_level(L, elev, t2):
