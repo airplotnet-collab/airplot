@@ -23,15 +23,17 @@ humidity and lift interpolated between the levels):
        patchy MOD icing in stratiform cloud)
   SEV: top -16 C or warmer, lift >= 13 cm/s, the icing part mostly 0 to -10 C, >= 5,000 ft of it, <= half the cloud below -20 C
   no LGT: anything weaker is left out
-  type: RIME - stratiform (CAPE < 100) with the icing part averaging -10 C or colder (small droplets)
+  type: RIME - stratiform (CAPE < 100) with the icing part averaging -10 C or colder, or thin (icing part under 4,000 ft):
+               small droplets, little liquid water (2026-11-30: the thin-cloud part, as the Icing Cheat Sheet 2024)
         CLR  - large drops / SLD:
                FZRA / PL: a warm layer aloft (> +1 C) over a sub-zero surface with precipitation (>= 0.3 mm in 3 h), under
                           a cloud layer with ice (top -10 C or colder) - snow that melts (2026-11-22)
-                          -> SEV CLR from the surface to the top of the warm layer when it is FZRA: the warm layer above
-                             +3 C (the snow melts fully) and no cold layer under it that refreezes the drops (T -10 C or
-                             colder, or below -6 C all the way up from the ground through 2,500 ft);
-                             MOD CLR when it is PL: +1 to +3 C (the snow only partly melts) or refrozen (2026-11-29, CN's
-                             precip-typing note)
+                          -> SEV CLR from the surface to the top of the warm layer (the above-freezing layer), for
+                             FZRA and PL alike: "freezing rain / ice pellets requires at least LCA SEV" (Icing Cheat
+                             Sheet 2024; 2026-11-30 - the 29 Nov MOD for PL is undone)
+               non-classical FZRA: a water cloud (top warmer than -10 C, no ice) 10,000 ft or deeper, based under
+                    6,500 ft, over a sub-zero surface, with precipitation (>= 0.3 mm in 3 h): rain by collision-
+                    coalescence -> SEV CLR from the surface to the cloud top (2026-11-30, cheat sheet + precip-typing note)
                FZDZ: a low stratus layer (base under 6,500 ft above the ground, under 8,000 ft deep) with its top warmer
                      than -10 C, mostly below 0 C, and light precipitation (0.1 - 2 mm in 3 h), with no cloud layer
                      holding ice (top -10 C or colder: seeder-feeder snow) less than 5,000 ft above its top (2026-11-22;
@@ -47,7 +49,8 @@ humidity and lift interpolated between the levels):
         MXD  - everything else (the most common on the GFA, e.g. frontal cloud)
   a point keeps its most severe icing (on a tie CLR > MXD > RIME; layers of the same kind are joined: lowest base, highest top)
 TURBULENCE:
-  MECH  - over land, surface wind >= 25 kt or gusts >= 35 kt (SEV: wind >= 40 / gusts >= 50): surface to 3,000 ft above it
+  MECH  - over land, surface wind >= 25 kt or gusts >= 35 kt (SEV: sustained >= 35 kt - the MOIP rule - or gusts >= 50);
+          over water MOD from 35 kt, SEV from 45 kt sustained (2026-11-30, Turbulence MOIP 2024): surface to 3,000 ft above it
   LEE   - mountain waves: ground >= 800 m and 700 hPa wind >= 40 kt (SEV >= 60 kt): surface to 5,000 ft above 700 hPa
   WS    - vertical wind shear between two levels (925 - 500 hPa): MOD >= 8 kt / 1,000 ft, SEV >= 12
   CAT   - 500 - 250 hPa: shear MOD >= 10 / SEV >= 14 kt per 1,000 ft, or the Ellrod index (shear x deformation)
@@ -55,6 +58,9 @@ TURBULENCE:
   (2026-11-23, CN) the shear rules (WS and the CAT shear) only where the layer is not too stable: bulk Richardson number
           < 1 for MOD, < 0.25 for SEV (2026-11-24: was 0.5) - a shear across an inversion or a frontal layer gave long SEV
           bands no GFA had; the Ellrod index only where Ri < 2, SEV from 30 (was 20)
+  (2026-11-30) scale: the terrain slope (orographic lift) and the wind deformation (Ellrod) are taken from fields smoothed
+          to about 0.25 deg on finer grids (RDPS 0.1 deg), so the limits above - tuned on ECMWF 0.25 deg - mean the same
+          on both models
 FREEZING LEVEL: the lowest height where the temperature drops to 0 C (0 = below freezing at the surface).
 
 Output per grid point (the most severe layer): intensity 0-3 + 4 x type / cause, base and top in hundreds of feet ASL.
@@ -79,6 +85,7 @@ ICG = dict(
     lift_mod=4.0, lift_cold=0.5, lift_sev=13.0, frac10_sev=0.5, etcu_depth=2000.0, etcu_grad=0.5,
     rime_depth=4000 * FT, rime_t=-10.0, conv=100.0, tcu=300.0, cb=1000.0, precip=0.3,
     fzdz_top=-10.0, fzdz_lo=0.1, fzdz_hi=2.0, fzdz_depth=8000 * FT, seed_gap=5000 * FT, pl_warm=3.0, pl_cold=-10.0, pl_cold6=-6.0, pl_depth=2500 * FT, low_agl=1981.0, oro_fade=3000.0,
+    nc_depth=10000 * FT, scale_deg=0.25,
 )
 
 # the pressure-level fields this needs (for the download list)
@@ -91,6 +98,21 @@ NEED = {
 }
 # wanted but not essential: without it the lift is the orographic part only
 OPTIONAL = {"w": set(ILEV)}
+
+
+def _coarse(a, res_deg):
+    """(2026-11-30) a field (last two axes = the grid) box-smoothed to about scale_deg when the grid is finer (RDPS 0.1 deg ->
+    3 x 3 points); unchanged on ECMWF's 0.25 deg. Keeps the slope / deformation limits on the same scale for both models."""
+    k = int(round(ICG["scale_deg"] / max(res_deg, 1e-6)))
+    if k <= 1: return a
+    if k % 2 == 0: k += 1
+    h = k // 2; a = np.asarray(a, np.float64)
+    pad = [(0, 0)] * (a.ndim - 2) + [(h, h), (h, h)]
+    b = np.pad(a, pad, mode="edge")
+    c = np.cumsum(np.cumsum(b, axis=-1), axis=-2)
+    c = np.pad(c, [(0, 0)] * (a.ndim - 2) + [(1, 0), (1, 0)])
+    out = (c[..., k:, k:] - c[..., :-k, k:] - c[..., k:, :-k] + c[..., :-k, :-k]) / (k * k)
+    return out.astype(np.float32)
 
 
 def _layers(z, i, nlev):
@@ -152,7 +174,8 @@ def _lift(L, elev, lat, res_deg):
     (10 m-to-level wind up the terrain slope, fading out oro_fade m above the ground)."""
     dy = R_EARTH * np.radians(res_deg)
     dx = np.maximum(R_EARTH * np.cos(np.radians(lat)) * np.radians(res_deg), 1000.0)
-    dh_dx = np.gradient(elev, axis=-1) / dx; dh_dy = -np.gradient(elev, axis=-2) / dy   # rows go north -> south
+    es = _coarse(elev, res_deg)   # (2026-11-30) the slope on the ~0.25 deg scale
+    dh_dx = np.gradient(es, axis=-1) / dx; dh_dy = -np.gradient(es, axis=-2) / dy   # rows go north -> south
     out = []
     for p in ILEV:
         Z = L[("gh", p)]
@@ -221,7 +244,7 @@ def icing(L, elev, t2, cape, tp3, sf3, lcc, mcc, lat, res_deg):
         supply = warm | (lift >= c["lift_cold"])   # cold top: some lift (overrunning ~2 cm/s) keeps the droplets coming
         mod = m & (cover >= c["cover"]) & (smain >= c["icing_score"]) & (dice >= c["depth_mod"]) & supply
         sev = mod & warm & (lift >= c["lift_sev"]) & (f10i >= c["frac10_sev"]) & (dice >= c["depth_sev"]) & (coldf <= c["cold"])
-        rime = (cv < c["conv"]) & (tmean <= c["rime_t"])   # stratiform, the icing part mostly -10 C or colder: small droplets
+        rime = (cv < c["conv"]) & ((tmean <= c["rime_t"]) | (dice < c["rime_depth"]))   # stratiform, the icing part mostly -10 C or colder, or thin: small droplets
         inten = np.where(sev, 3, np.where(mod, 2, 0)); typ = np.where(rime & ~sev, 0, 1)
         lo = np.maximum(st["ib"], elev); hi = st["it"]
         ok = m & np.isfinite(lo) & np.isfinite(hi)
@@ -232,11 +255,14 @@ def icing(L, elev, t2, cape, tp3, sf3, lcc, mcc, lat, res_deg):
         fzdz = (ok & (base_agl < c["low_agl"]) & (D < c["fzdz_depth"]) & (ttop > c["fzdz_top"]) & (ttop <= 0)
                 & (share >= c["share"]) & (tp >= c["fzdz_lo"]) & (tp < c["fzdz_hi"]) & (cover >= c["cover"]))
         if fzdz.any(): pend.append((fzdz, np.where(t2 <= 0, elev, np.where(ok, lo, 0)), np.where(ok, st["ct"], 0)))
+        # (2026-11-30) non-classical FZRA: a deep water cloud (no ice, 10,000 ft or more) raining by collision-coalescence
+        ncz = (ok & (base_agl < c["low_agl"]) & (D >= c["nc_depth"]) & (ttop > c["fzdz_top"]) & (tp >= c["precip"]) & (t2 <= 0))
+        if ncz.any(): pnc.append((ncz, st["ct"].copy()))
         icy = m & np.isfinite(st["ct"]) & (ttop <= c["fzdz_top"])
         iceany[...] = iceany | icy; icetop[...] = np.where(icy, np.maximum(icetop, st["ct"]), icetop)
         if icy.any(): icyb.append((icy, st["cb"].copy()))   # (2026-11-29) the ice layer's base, for the seeder-feeder gap
 
-    pend = []; icyb = []; iceany = np.zeros(shape, bool); icetop = np.full(shape, -np.inf, np.float32)   # (2026-11-22) cloud layers with ice
+    pend = []; pnc = []; icyb = []; iceany = np.zeros(shape, bool); icetop = np.full(shape, -np.inf, np.float32)   # (2026-11-22) cloud layers with ice
     anycloud = np.zeros(shape, bool); c10 = np.zeros(shape, bool); liftice = np.full(shape, -99.0, np.float32)
     for z in zs:
         # interpolate the levels to the height z
@@ -275,6 +301,11 @@ def icing(L, elev, t2, cape, tp3, sf3, lcc, mcc, lat, res_deg):
         for icy, cb in icyb: seed |= icy & (cb >= hi_ - 1.0) & (cb - hi_ < c["seed_gap"])
         f = fzdz & ~seed
         put(np.where(f, np.where(wn_any | (tp >= 1.0), 3, 2), 0), 2, lo_, hi_)   # (2026-11-23, CN) MOD CLR, as the GFA ("MX / CLR DUE FZDZ"); SEV is for FZRA
+    for ncz, hi_ in pnc:   # (2026-11-30) non-classical FZRA: SEV CLR, surface to the cloud top (no ice falling in from above)
+        seed = np.zeros(shape, bool)
+        for icy, cb in icyb: seed |= icy & (cb >= hi_ - 1.0) & (cb - hi_ < c["seed_gap"])
+        f = ncz & ~seed
+        put(np.where(f, 3, 0), 2, np.where(f, elev, 0), np.where(f, hi_, 0))
 
     # --- convection: TCU (MOD CLR, freezing level to -10 C) and CB (SEV CLR, freezing level to -40 C / the CB top)
     z0c = isotherm(L, elev, t2, 0.0)
@@ -296,11 +327,9 @@ def icing(L, elev, t2, cape, tp3, sf3, lcc, mcc, lat, res_deg):
     # with ice to melt: a cloud layer whose top is -10 C or colder, the warm layer below that top
     wz = warm_nose(L, elev, t2, icetop)
     fz = np.isfinite(wz) & pr & iceany
-    # (2026-11-29, CN's precip-typing note) FZRA (SEV) only when the snow melts fully (warm layer above +3 C) and is not
-    # refrozen under it; else ice pellets (MOD CLR - a PL / FZRA mix)
-    tmax, tmin_c, cold6 = warm_detail(L, elev, t2, icetop)
-    pl = (tmax <= c["pl_warm"]) | (tmin_c <= c["pl_cold"]) | cold6
-    put(np.where(fz, np.where(pl, 2, 3), 0), 2, np.where(fz, elev, 0), np.where(fz, np.nan_to_num(wz), 0))
+    # (2026-11-30) SEV CLR for FZRA and PL alike ("freezing rain / ice pellets requires at least LCA SEV", Icing Cheat Sheet
+    # 2024); warm_detail() still tells PL from FZRA for anyone who needs the type
+    put(np.where(fz, 3, 0), 2, np.where(fz, elev, 0), np.where(fz, np.nan_to_num(wz), 0))
 
     code = np.where(best > 0, best + 4 * btyp, 0)
     base = np.where(best > 0, np.maximum(bb, 0) * M2HFT, 0); top = np.where(best > 0, bt * M2HFT, 0)
@@ -354,7 +383,7 @@ def freezing_level(L, elev, t2):
 
 def _deformation(u, v, lat, res_deg):
     """total deformation (s-1) of a wind field in kt on a regular lat / lon grid (last two axes: row from the north, col)."""
-    um, vm = u * KT2MS, v * KT2MS
+    um, vm = _coarse(u, res_deg) * KT2MS, _coarse(v, res_deg) * KT2MS   # (2026-11-30) on the ~0.25 deg scale
     dy = R_EARTH * np.radians(res_deg)
     dx = np.maximum(R_EARTH * np.cos(np.radians(lat)) * np.radians(res_deg), 1000.0)
     du_dx = np.gradient(um, axis=-1) / dx; dv_dx = np.gradient(vm, axis=-1) / dx
@@ -379,8 +408,10 @@ def turbulence(L, elev, u10, v10, gust, lat, res_deg):
 
     # mechanical
     w10 = np.hypot(np.nan_to_num(u10), np.nan_to_num(v10)); g = np.nan_to_num(gust)
-    land = elev > 5.0   # (over the sea a strong wind is not "mechanical" turbulence - nothing to trip it)
-    mech = np.where(land, np.where((w10 >= 40) | (g >= 50), 3, np.where((w10 >= 25) | (g >= 35), 2, 0)), 0)
+    land = elev > 5.0
+    # (2026-11-30, Turbulence MOIP 2024) land: SEV from 35 kt sustained (or gusts >= 50); water: MOD from 35 kt, SEV from 45 kt
+    mech = np.where(land, np.where((w10 >= 35) | (g >= 50), 3, np.where((w10 >= 25) | (g >= 35), 2, 0)),
+                    np.where(w10 >= 45, 3, np.where(w10 >= 35, 2, 0)))
     put(mech, 1, elev * 0, elev + 914.0)
     # mountain waves
     if ("u", 700) in L:
