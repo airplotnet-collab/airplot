@@ -1,0 +1,21 @@
+name: RDPS probe (temporary)
+on:
+  push:
+    branches: [rdps-tiles]
+    paths: ['.github/workflows/rdpsprobe.yml']
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: List the RDPS files
+        run: |
+          D=$(date -u +%Y%m%d)
+          for u in "https://dd.weather.gc.ca/today/model_rdps/10km/" "https://dd.weather.gc.ca/$D/WXO-DD/model_rdps/10km/"; do echo "== $u"; curl -s "$u" | grep -o 'href="[^"]*"' | head -20; done
+          for H in 12 06 00; do
+            U="https://dd.weather.gc.ca/$D/WXO-DD/model_rdps/10km/$H/003/"
+            N=$(curl -s "$U" | grep -o 'href="[^"]*grib2"' | wc -l); echo "== $U $N files"
+            if [ "$N" -gt 0 ]; then curl -s "$U" | grep -o 'href="[^"]*grib2"' | sed 's/href="//;s/"$//' | sed -E 's/^[0-9T]+Z_MSC_RDPS_//;s/_RLatLon.*//' | sort; break; fi
+          done
+          U0="https://dd.weather.gc.ca/$D/WXO-DD/model_rdps/10km/$H/000/"; echo "== 000 only:"; curl -s "$U0" | grep -o 'href="[^"]*grib2"' | sed 's/href="//;s/"$//' | sed -E 's/^[0-9T]+Z_MSC_RDPS_//;s/_RLatLon.*//' | sort > a0; curl -s "$U" | grep -o 'href="[^"]*grib2"' | sed 's/href="//;s/"$//' | sed -E 's/^[0-9T]+Z_MSC_RDPS_//;s/_RLatLon.*//' | sort > a3; comm -23 a0 a3
+          echo "== hours"; curl -s "https://dd.weather.gc.ca/$D/WXO-DD/model_rdps/10km/$H/" | grep -o 'href="[0-9]*/"' | tr '\n' ' '
+          echo; curl -s "$U" | grep -o 'href="[^"]*grib2"' | head -2; curl -sI "$U$(curl -s "$U" | grep -o 'href="[^"]*AirTemp_AGL-2m[^"]*"' | sed 's/href="//;s/"$//' | head -1)" | head -5
