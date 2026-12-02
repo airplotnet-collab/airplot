@@ -38,6 +38,9 @@ humidity and lift interpolated between the levels):
                      than -10 C, mostly below 0 C, and light precipitation (0.1 - 2 mm in 3 h), with no cloud layer
                      holding ice (top -10 C or colder: seeder-feeder snow) less than 5,000 ft above its top (2026-11-22;
                      2026-11-29: the 5,000 ft gap - further up, the snow sublimates in the drier air between, CN's note)
+                     (2026-12-01, CN) read top-down: a cold, almost saturated layer counts as holding ice too - RH >= 80 %
+                     at -10 C or colder (near ice saturation: snow crystals grow), joined to any cloud under it. A low deck
+                     under such a layer is snow (seeder-feeder), not FZDZ - as the precipitation-type rule in the pages
                      -> MOD CLR through the layer (from the surface when it is below 0 C there); SEV CLR when a warm
                      layer aloft or >= 1 mm in 3 h comes with it (freezing precipitation at a warm front) (2026-11-23)
                CB:  CAPE >= 1000 J/kg with precipitation -> SEV CLR from the freezing level to the -40 C level or the
@@ -84,7 +87,7 @@ ICG = dict(
     share=0.5, cold=0.5, depth_mod=1500 * FT, depth_sev=5000 * FT, warm_top=-16.0, icing_score=0.6, main_score=0.45,
     lift_mod=4.0, lift_cold=0.5, lift_sev=13.0, frac10_sev=0.5, etcu_depth=2000.0, etcu_grad=0.5,
     rime_depth=4000 * FT, rime_t=-10.0, conv=100.0, tcu=300.0, cb=1000.0, precip=0.3,
-    fzdz_top=-10.0, fzdz_lo=0.1, fzdz_hi=2.0, fzdz_depth=8000 * FT, seed_gap=5000 * FT, pl_warm=3.0, pl_cold=-10.0, pl_cold6=-6.0, pl_depth=2500 * FT, low_agl=1981.0, oro_fade=3000.0,
+    fzdz_top=-10.0, fzdz_lo=0.1, fzdz_hi=2.0, fzdz_depth=8000 * FT, seed_gap=5000 * FT, ice_rh=80.0, ice_t=-10.0, pl_warm=3.0, pl_cold=-10.0, pl_cold6=-6.0, pl_depth=2500 * FT, low_agl=1981.0, oro_fade=3000.0,
     nc_depth=10000 * FT, scale_deg=0.25,
 )
 
@@ -263,6 +266,13 @@ def icing(L, elev, t2, cape, tp3, sf3, lcc, mcc, lat, res_deg):
         if icy.any(): icyb.append((icy, st["cb"].copy()))   # (2026-11-29) the ice layer's base, for the seeder-feeder gap
 
     pend = []; pnc = []; icyb = []; iceany = np.zeros(shape, bool); icetop = np.full(shape, -np.inf, np.float32)   # (2026-11-22) cloud layers with ice
+    # (2026-12-01, CN) top-down ice: runs of the column that are cloud (RH >= cloud_rh) or cold and almost saturated (RH >= ice_rh at
+    # ice_t or colder); a run whose top is ice_t or colder holds ice. Its base may be inside the low deck (one cloud with a cold top).
+    icyr = []; inrun = np.zeros(shape, bool); rb = np.full(shape, np.inf, np.float32); rt = np.full(shape, -np.inf, np.float32); rtt = np.zeros(shape, np.float32)
+    def run_end(m):
+        icy = m & np.isfinite(rt) & (rtt <= c["ice_t"])
+        iceany[...] = iceany | icy; icetop[...] = np.where(icy, np.maximum(icetop, rt), icetop)
+        if icy.any(): icyr.append((icy, rb.copy(), rt.copy()))
     anycloud = np.zeros(shape, bool); c10 = np.zeros(shape, bool); liftice = np.full(shape, -99.0, np.float32)
     for z in zs:
         # interpolate the levels to the height z
@@ -291,19 +301,29 @@ def icing(L, elev, t2, cape, tp3, sf3, lcc, mcc, lat, res_deg):
         st["ib"] = np.where(main, np.minimum(st["ib"], z - dz / 2), st["ib"]); st["it"] = np.where(main, np.maximum(st["it"], z + dz / 2), st["it"])
         st["ttop"] = np.where(cl, Tz, st["ttop"])
         incl = cl; anycloud |= cl
+        cr_ = np.isfinite(Tz) & (z > elev + 50.0) & ((Rz >= c["cloud_rh"]) | ((Tz <= c["ice_t"]) & (Rz >= c["ice_rh"])))
+        rend = inrun & ~cr_
+        if rend.any():
+            run_end(rend); rb = np.where(rend, np.inf, rb).astype(np.float32); rt = np.where(rend, -np.inf, rt).astype(np.float32)
+        rb = np.where(cr_, np.minimum(rb, z - dz / 2), rb).astype(np.float32); rt = np.where(cr_, np.maximum(rt, z + dz / 2), rt).astype(np.float32)
+        rtt = np.where(cr_, Tz, rtt).astype(np.float32); inrun = cr_
     if incl.any():
         finish(incl)
+    if inrun.any():
+        run_end(inrun)
     # (2026-11-23, CN) freezing drizzle: MOD CLR (as the GFA's "DUE FZDZ"); SEV CLR where it comes with a warm layer aloft or
     # heavier precipitation (>= 1 mm in 3 h) - freezing precipitation at a warm front, the GFA's "SEV CLR DUE FZ PCPN"
     wn_any = np.isfinite(warm_nose(L, elev, t2))
     for fzdz, lo_, hi_ in pend:
         seed = np.zeros(shape, bool)   # (2026-11-29, CN) an ice layer less than 5,000 ft above this layer's top: its snow falls in
         for icy, cb in icyb: seed |= icy & (cb >= hi_ - 1.0) & (cb - hi_ < c["seed_gap"])
+        for icy, b_, t_ in icyr: seed |= icy & (t_ > hi_ + 1.0) & (b_ - hi_ < c["seed_gap"])   # (2026-12-01) a cold moist run reaching above this top
         f = fzdz & ~seed
         put(np.where(f, np.where(wn_any | (tp >= 1.0), 3, 2), 0), 2, lo_, hi_)   # (2026-11-23, CN) MOD CLR, as the GFA ("MX / CLR DUE FZDZ"); SEV is for FZRA
     for ncz, hi_ in pnc:   # (2026-11-30) non-classical FZRA: SEV CLR, surface to the cloud top (no ice falling in from above)
         seed = np.zeros(shape, bool)
         for icy, cb in icyb: seed |= icy & (cb >= hi_ - 1.0) & (cb - hi_ < c["seed_gap"])
+        for icy, b_, t_ in icyr: seed |= icy & (t_ > hi_ + 1.0) & (b_ - hi_ < c["seed_gap"])
         f = ncz & ~seed
         put(np.where(f, 3, 0), 2, np.where(f, elev, 0), np.where(f, hi_, 0))
 
