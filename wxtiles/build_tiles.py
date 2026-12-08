@@ -128,6 +128,11 @@ VARS = [
     ("u925",  "i1", 1.0, 0.0,    "lin"),
     ("v925",  "i1", 1.0, 0.0,    "lin"),
 ]
+# (2026-12-08, CN) the low-level jet, worked out here once (llj.py - the same test as wx.html's LLJ layer) instead of in every browser:
+# llju / lljv = the jet wind (kt, missing where no jet), lljh = core height (m above the ground), lljk = core level code, llji = surface
+# inversion under it. At the end, so the fields before keep their place. Packed step by step (LLJP), not kept as float arrays (memory).
+import llj
+VARS += llj.VARS
 # (2026-11-16, CN) model icing / turbulence / freezing level (icing_turb.py) for the TAF Map's GFA-style layer. In tiles
 # of their own (<out>/g/<lat0>_<lon0>.bin - the same layout, these variables only, steps up to DER_MAX_STEP), so the
 # map can read a whole chart's worth of them without the full tiles. World set only (not the 9 km one).
@@ -149,7 +154,9 @@ MISSING = {"i1": -128, "u1": 255, "i2": -32768}
 LIMITS = {"i1": (-127, 127), "u1": (0, 254), "i2": (-32767, 32767)}
 MS2KT = 1.943844
 
-data = {name: np.full((NS,) + GRID, np.nan, dtype=np.float32) for name, *_ in VARS}
+data = {name: np.full((NS,) + GRID, np.nan, dtype=np.float32) for name, *_ in VARS if name not in llj.NAMES}
+LLJP = {}      # (2026-12-08) llj.NAMES -> packed arrays [step][...] (filled in lljs())
+LLJAX = None   # (2026-12-08) the jet core lines per step (world set only) -> <out>/llj.json
 ddata = {name: np.full((len(DSTEPS),) + GRID, np.nan, dtype=np.float32) for name, *_ in DVARS}
 elev = np.zeros(GRID, dtype=np.float32)       # model ground height, m (ECMWF orography)
 have_elev = False
@@ -375,6 +382,29 @@ def ecmwf():
     run = run.replace(tzinfo=None)
     return run, got, gfs_c
 
+def lljs():
+    """(2026-12-08, CN) the low-level jet at every step (llj.py): the fields, packed straight away, and the jet core lines (world set).
+    ECMWF open data: 100 m, 925 / 850 / 700 hPa winds (no 970 / 950 / 900 hPa)."""
+    global LLJAX
+    t0 = time.time(); spec = {n: (t, sc, off, tr) for n, t, sc, off, tr in llj.VARS}
+    for n, (t, *_r) in spec.items(): LLJP[n] = np.full((NS,) + GRID, MISSING[t], {"i1": "<i1", "u1": "<u1", "i2": "<i2"}[t])
+    ax = [] if not NINE else None; share = []
+    for k in range(NS):
+        lev = {1000: {"z": data["z1000"][k]}, 925: {"u": data["u925"][k], "v": data["v925"][k], "z": data["z925"][k], "t": data["t925"][k]},
+               850: {"u": data["u850"][k], "v": data["v850"][k], "z": data["z850"][k], "t": data["t850"][k]},
+               700: {"u": data["u700"][k], "v": data["v700"][k], "z": data["z700"][k]}}
+        F = llj.fields(data["u10"][k], data["v10"][k], data["u100"][k], data["v100"][k], elev, data["t2"][k], lev)
+        for n, (t, sc, off, tr) in spec.items(): LLJP[n][k] = pack(n, t, sc, off, tr, F[n])
+        share.append(float(np.isfinite(F["llju"]).mean()))
+        if ax is not None:
+            try:
+                ax.append(llj.axes(np.hypot(F["llju"], F["lljv"]), F["llju"], F["lljv"], 90.0, -180.0, RES, wrap=True, max_n=80))
+            except Exception as e:
+                log("  step", STEPS[k], "jet core lines failed:", e); ax.append([])
+    LLJAX = ax
+    log("low-level jet: share of points with a jet %.3f (max over steps), %s core lines, %d s" % (max(share) if share else 0,
+        sum(len(a) for a in ax) if ax is not None else "no", time.time() - t0))
+
 def pack(name, dtype, scale, offset, tr, arr):
     a = np.array(arr, dtype=np.float64)
     a = np.sqrt(np.maximum(a, 0)) / scale if tr == "sqrt" else (a - offset) / scale
@@ -387,7 +417,7 @@ def pack(name, dtype, scale, offset, tr, arr):
 def write_tiles(run, gfs_cycle):
     os.makedirs(OUT + "/t", exist_ok=True)
     # pre-pack every variable once (whole globe), then cut
-    packed = {name: pack(name, dt_, sc, off, tr, data[name]) for name, dt_, sc, off, tr in VARS}
+    packed = {name: LLJP[name] if name in LLJP else pack(name, dt_, sc, off, tr, data[name] if name in data else np.full((NS,) + GRID, np.nan, np.float32)) for name, dt_, sc, off, tr in VARS}
     elev_p = np.clip(np.round(elev), -500, 9000).astype("<i2")
     n = 0; total = 0
     if NINE:
@@ -449,7 +479,13 @@ def write_tiles(run, gfs_cycle):
         "steps": STEPS, "tile": TILE, "res": RES, "n": TP, "hasElev": have_elev,
         "vars": [{"name": nme, "type": t, "scale": sc, "offset": off, "tr": tr, "missing": MISSING[t]} for nme, t, sc, off, tr in VARS],
         "order": "per variable: [step][row from north][col from west]; then elevation int16 [row][col]",
+        "llj": "llj.json" if LLJAX is not None else None,   # (2026-12-08) the jet core lines (world set)
     }
+    if LLJAX is not None:   # (2026-12-08) before meta.json: a page that reads the new meta.json finds the lines of the same run
+        with open(OUT + "/llj.json", "w") as f:
+            json.dump({"run": meta["run"], "made": meta["made"], "steps": STEPS, "axes": LLJAX,
+                       "note": "low-level jet core lines (llj.py): per step a list of {k: core speed kt, p: [lat, lon, ...] upstream to downstream}"}, f, separators=(",", ":"))
+        log("llj.json", round(os.path.getsize(OUT + "/llj.json") / 1e3), "kB,", sum(len(a) for a in LLJAX), "jet core lines")
     with open(OUT + "/meta.json", "w") as f:
         json.dump(meta, f)
     log("tiles", n, "total", round(total / 1e6, 1), "MB")
@@ -461,7 +497,9 @@ if __name__ == "__main__":
     for k in range(NS):
         data["vis"][k] = vis_sm(data["t2"][k], data["td2"][k], np.hypot(data["u10"][k], data["v10"][k]), data["tp"][k], data["sf"][k])
     log("visibility estimated from ECMWF fields; share of points under 3 SM at step 12: %.3f" % float(np.nanmean(data["vis"][min(4, NS - 1)] < 3)))
+    lljs()
     for name, *_ in VARS:
+        if name not in data: continue
         miss = int(np.isnan(data[name]).all(axis=tuple(range(1, data[name].ndim))).sum())
         log(f"{name:5s} missing steps: {miss}/{NS}")
     write_tiles(run, c)
