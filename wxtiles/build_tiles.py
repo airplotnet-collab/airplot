@@ -133,6 +133,9 @@ VARS = [
 # inversion under it. At the end, so the fields before keep their place. Packed step by step (LLJP), not kept as float arrays (memory).
 import llj
 VARS += llj.VARS
+# (2026-12-08, CN) 500 hPa absolute vorticity (relative + f), 1e-5 s-1, worked out here from the 500 hPa wind (absvort) for wx.html's
+# Instability / UA layer. 0.5 steps from -43.5 to +83.5. At the end, so the fields before keep their place (the page reads them by name anyway).
+VARS += [("av500", "i1", 0.5, 20.0, "lin")]
 # (2026-11-16, CN) model icing / turbulence / freezing level (icing_turb.py) for the TAF Map's GFA-style layer. In tiles
 # of their own (<out>/g/<lat0>_<lon0>.bin - the same layout, these variables only, steps up to DER_MAX_STEP), so the
 # map can read a whole chart's worth of them without the full tiles. World set only (not the 9 km one).
@@ -405,6 +408,24 @@ def lljs():
     log("low-level jet: share of points with a jet %.3f (max over steps), %s core lines, %d s" % (max(share) if share else 0,
         sum(len(a) for a in ax) if ax is not None else "no", time.time() - t0))
 
+def absvort(u, v, lat, res, wrap):
+    """(2026-12-08, CN) absolute vorticity (relative vorticity + f) from the wind, in 1e-5 s-1.
+    u / v in kt on a grid with rows from north to south and columns from west to east, res degrees apart; lat = the
+    latitude of every point (same shape). wrap = the columns go all the way round the globe (the world set).
+    zeta = dv/dx - du/dy + u tan(lat) / R  (the last term: the curvature of the lat / lon grid)."""
+    R, D = 6371000.0, math.pi / 180.0
+    u = np.asarray(u, np.float64) / MS2KT; v = np.asarray(v, np.float64) / MS2KT; la = np.asarray(lat, np.float64) * D
+    if wrap:
+        dvx = (np.roll(v, -1, axis=-1) - np.roll(v, 1, axis=-1)) / 2.0
+    else:
+        dvx = np.gradient(v, axis=-1)
+    duy = -np.gradient(u, axis=-2)   # rows run north -> south: d/dlat = -d/drow
+    cs = np.cos(la)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        z = dvx / (R * cs * res * D) - duy / (R * res * D) + u * np.tan(la) / R + 2 * 7.2921e-5 * np.sin(la)
+    z[np.abs(la) > 89.0 * D] = np.nan
+    return (z * 1e5).astype(np.float32)
+
 def pack(name, dtype, scale, offset, tr, arr):
     a = np.array(arr, dtype=np.float64)
     a = np.sqrt(np.maximum(a, 0)) / scale if tr == "sqrt" else (a - offset) / scale
@@ -497,6 +518,9 @@ if __name__ == "__main__":
     for k in range(NS):
         data["vis"][k] = vis_sm(data["t2"][k], data["td2"][k], np.hypot(data["u10"][k], data["v10"][k]), data["tp"][k], data["sf"][k])
     log("visibility estimated from ECMWF fields; share of points under 3 SM at step 12: %.3f" % float(np.nanmean(data["vis"][min(4, NS - 1)] < 3)))
+    for k in range(NS):   # (2026-12-08) 500 hPa absolute vorticity from the 500 hPa wind (9 km set: tile by tile, the world set: round the globe)
+        data["av500"][k] = absvort(data["u500"][k], data["v500"][k], LATG, RES, wrap=not NINE)
+    log("500 hPa absolute vorticity: range %.1f to %.1f x 1e-5 s-1 at step 12" % (float(np.nanmin(data["av500"][min(4, NS - 1)])), float(np.nanmax(data["av500"][min(4, NS - 1)]))))
     lljs()
     for name, *_ in VARS:
         if name not in data: continue
