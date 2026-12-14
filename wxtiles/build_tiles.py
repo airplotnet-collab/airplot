@@ -29,7 +29,11 @@ import time
 import numpy as np
 import requests
 
-STEPS = list(range(0, 121, 3))           # 0 - 120 h every 3 h
+# (2026-12-14, CN) WX_EXT=1: the EXTENDED set (wxtiles-ext.yml) - days 5 to 15 of the 00 / 12Z runs, R2 only (wx.airplot.net/wxx/).
+# ECMWF open data: 00/12Z 0-144 h every 3 h, then 150-360 h every 6 h (06/18Z stop at +90 h, so only 00/12Z qualify).
+# +120 h is kept as the first step: the precipitation / snowfall totals of +126 h are worked out from it (the page skips it - the main set has it).
+EXT = os.environ.get("WX_EXT", "0") == "1"
+STEPS = ([120] + list(range(126, 145, 3)) + list(range(150, 361, 6))) if EXT else list(range(0, 121, 3))   # main set: 0 - 120 h every 3 h
 NS = len(STEPS)
 # (2026-11-15) WX_RES=0p1: the 9 km (0.1 deg) ECMWF data, cut only for the REGIONS below (the world stays 0.25 deg).
 RESOL = os.environ.get("WX_RES", "0p25")
@@ -132,7 +136,7 @@ VARS = [
 # llju / lljv = the jet wind (kt, missing where no jet), lljh = core height (m above the ground), lljk = core level code, llji = surface
 # inversion under it. At the end, so the fields before keep their place. Packed step by step (LLJP), not kept as float arrays (memory).
 import llj
-VARS += llj.VARS
+if not EXT: VARS += llj.VARS   # (2026-12-14) the extended set: no low-level jet (days 5-15)
 # (2026-12-08, CN) 500 hPa absolute vorticity (relative + f), 1e-5 s-1, worked out here from the 500 hPa wind (absvort) for wx.html's
 # Instability / UA layer. 0.5 steps from -43.5 to +83.5. At the end, so the fields before keep their place (the page reads them by name anyway).
 VARS += [("av500", "i1", 0.5, 20.0, "lin")]
@@ -150,7 +154,7 @@ DVARS = [
     ("trbt",  "u1", 2.0, 0.0,    "lin"),
     ("fzl",   "u1", 2.0, 0.0,    "lin"),
 ]
-DER = os.environ.get("WX_DER", "0" if NINE else "1") == "1"
+DER = os.environ.get("WX_DER", "0" if (NINE or EXT) else "1") == "1"   # (2026-12-14) no icing / turbulence in the extended set
 DER_MAX_STEP = int(os.environ.get("WX_DER_MAX_STEP", "120"))   # (2026-11-21, CN) every step, as the other fields (was 48)
 DSTEPS = [h for h in STEPS if h <= DER_MAX_STEP] if DER else []
 MISSING = {"i1": -128, "u1": 255, "i2": -32768}
@@ -251,7 +255,16 @@ def ecmwf():
     if not run:
         raise SystemExit("no complete ECMWF run found")
     log("ECMWF run", run, stream, "mirrors", [m.split("/")[2] for m in MIRRORS])
-    SFC = {"2t", "2d", "msl", "10u", "10v", "10fg", "10fg3", "tcc", "lcc", "mcc", "hcc", "tp", "sf", "mucape", "tclw", "100u", "100v"}   # (2026-11-22) + 100 m wind
+    if EXT and os.environ.get("WX_FORCE", "0") != "1":   # (2026-12-14) the extended set: a run already on R2 is not built again
+        try:
+            old = requests.get(os.environ.get("WX_LAST_META", "https://wx.airplot.net/wxx/meta.json"), timeout=20).json().get("run")
+            if old == run.strftime("%Y-%m-%dT%H:%MZ"):
+                log("extended set: run %s already built and uploaded - nothing to do" % old)
+                open(os.environ.get("GITHUB_OUTPUT", "/dev/null"), "a").write("skip=1\n"); raise SystemExit(0)
+        except SystemExit: raise
+        except Exception as e:
+            log("  last extended run not readable:", str(e)[:80])
+    SFC = {"2t", "2d", "msl", "10u", "10v", "10fg", "10fg3", "10fg6", "tcc", "lcc", "mcc", "hcc", "tp", "sf", "mucape", "tclw", "100u", "100v"}   # (2026-11-22) + 100 m wind
     PL = {"t": {1000, 925, 850, 700, 500, 300, 250}, "u": {925, 850, 700, 500, 300, 250}, "v": {925, 850, 700, 500, 300, 250}, "r": {1000, 925, 850, 700, 500, 300, 250}, "gh": {1000, 925, 850, 700, 500, 300, 250}}
     import icing_turb
     NX = {k: icing_turb.NEED.get(k, set()) | icing_turb.OPTIONAL.get(k, set()) for k in set(icing_turb.NEED) | set(icing_turb.OPTIONAL)}
@@ -287,6 +300,19 @@ def ecmwf():
         for f in ex.map(get, STEPS):
             if f: files.append(f)
     log("downloaded", len(files), "steps,", round(sum(os.path.getsize(f) for f in files) / 1e6), "MB in", round(time.time() - t0), "s; params", sorted(seen))
+    zfile = None
+    if EXT:   # (2026-12-14) the extended set has no step 0: the ground height (surface geopotential "z", step 0 only) on its own
+        try:
+            idx = http_get(ec_path(run, stream, 0, "index"))
+            for line in (idx or "").splitlines():
+                if not line.strip(): continue
+                j = json.loads(line)
+                if j.get("levtype") == "sfc" and j.get("param") == "z":
+                    o, n = int(j["_offset"]), int(j["_length"]); zfile = "ec_z.grib2"
+                    with open(zfile, "wb") as f: f.write(http_get(ec_path(run, stream, 0, "grib2"), (o, o + n - 1)))
+                    break
+        except Exception as e:
+            log("  ground height (step 0 z) failed:", e)
     sfc_ok, pl_ok = sorted(seen & SFC), sorted(seen & set(PL))
     got = set(sfc_ok + pl_ok)
     import eccodes
@@ -310,7 +336,7 @@ def ecmwf():
         elif sn == "10v": data["v10"][k] = g * MS2KT
         elif sn in ("100u", "u100"): data["u100"][k] = g * MS2KT
         elif sn in ("100v", "v100"): data["v100"][k] = g * MS2KT
-        elif sn in ("10fg", "fg10", "i10fg", "10fg3"): data["gust"][k] = g * MS2KT
+        elif sn in ("10fg", "fg10", "i10fg", "10fg3", "10fg6"): data["gust"][k] = g * MS2KT   # (2026-12-14) + 10fg6: the 6 h max after +144 h
         elif sn in ("tcc", "lcc", "mcc", "hcc"):
             data[sn][k] = g * (100.0 if np.nanmax(g) <= 1.5 else 1.0)
         elif sn in ("tp", "sf"): acc.setdefault(sn, {})[k] = g * 1000.0   # m -> mm
@@ -350,6 +376,11 @@ def ecmwf():
     for f in files:
         nf += read_grib(f, lambda gid, g: handle(gid, cut(g))); os.remove(f)
         for k in list(levs): derive(k)   # (each file is one step)
+    if zfile:
+        def zh(gid, g):
+            global have_elev
+            if eccodes.codes_get(gid, "shortName") == "z": elev[:] = cut(g) / 9.80665; have_elev = True
+        read_grib(zfile, zh); os.remove(zfile); log("ground height from step 0:", have_elev)
     log("decoded", nf, "fields in", round(time.time() - t0), "s")
     for sn, byk in acc.items():
         prev = None
@@ -487,7 +518,9 @@ def write_tiles(run, gfs_cycle):
                 ng += 1; gtotal += len(blob)
         log("icing / turbulence tiles", ng, "total", round(gtotal / 1e6, 1), "MB")
     meta = {
-        "source": "ECMWF IFS open data " + ("0.1 deg (9 km)" if NINE else "0.25 deg") + " (CC BY 4.0) - visibility estimated from it (dew-point spread, wind, rain, snow); ground height: its own orography (surface geopotential)",
+        "model": "ECext" if EXT else ("EC9km" if NINE else "EC25km"), "ext": EXT,   # (2026-12-14) the label the pages show
+        "periods": "precipitation / snowfall / gust per step: the period since the step before (3 h to +144 h, 6 h after)" if EXT else None,
+        "source": ("EXTENDED (+126 to +360 h) " if EXT else "") + "ECMWF IFS open data " + ("0.1 deg (9 km)" if NINE else "0.25 deg") + " (CC BY 4.0) - visibility estimated from it (dew-point spread, wind, rain, snow); ground height: its own orography (surface geopotential)",
         "vis": "estimated",
         "gfa": ({"dir": "g/", "steps": DSTEPS, "icgTypes": ["RIME", "MXD", "CLR"], "trbCauses": ["", "MECH", "LEE", "WS", "CAT"],
                  "vars": [{"name": nme, "type": t, "scale": sc, "offset": off, "tr": tr, "missing": MISSING[t]} for nme, t, sc, off, tr in DVARS],
@@ -521,9 +554,10 @@ if __name__ == "__main__":
     for k in range(NS):   # (2026-12-08) 500 hPa absolute vorticity from the 500 hPa wind (9 km set: tile by tile, the world set: round the globe)
         data["av500"][k] = absvort(data["u500"][k], data["v500"][k], LATG, RES, wrap=not NINE)
     log("500 hPa absolute vorticity: range %.1f to %.1f x 1e-5 s-1 at step 12" % (float(np.nanmin(data["av500"][min(4, NS - 1)])), float(np.nanmax(data["av500"][min(4, NS - 1)]))))
-    lljs()
+    if not EXT: lljs()
     for name, *_ in VARS:
         if name not in data: continue
         miss = int(np.isnan(data[name]).all(axis=tuple(range(1, data[name].ndim))).sum())
         log(f"{name:5s} missing steps: {miss}/{NS}")
     write_tiles(run, c)
+    open(os.environ.get("GITHUB_OUTPUT", "/dev/null"), "a").write("skip=0\nrun=%s\n" % run.strftime("%Y-%m-%dT%H:%MZ"))
