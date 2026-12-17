@@ -154,6 +154,9 @@ DVARS = [
     ("trbt",  "u1", 2.0, 0.0,    "lin"),
     ("fzl",   "u1", 2.0, 0.0,    "lin"),
 ]
+# (2026-12-16, CN) the turbulence as three separate layers (icing_turb.turbulence_layers): trl surface-based (MECH / LEE), trm shear below FL180 (WS),
+# trh FL180 and above (CAT) - each code, base, top like trb; packed step by step (DPACK), not kept as float arrays (memory). At the end, so the fields before keep their place; trb stays for older pages
+for _k in ("trl", "trm", "trh"): DVARS += [(_k, "u1", 1.0, 0.0, "lin"), (_k + "b", "u1", 2.0, 0.0, "lin"), (_k + "t", "u1", 2.0, 0.0, "lin")]
 DER = os.environ.get("WX_DER", "0" if (NINE or EXT) else "1") == "1"   # (2026-12-14) no icing / turbulence in the extended set
 DER_MAX_STEP = int(os.environ.get("WX_DER_MAX_STEP", "120"))   # (2026-11-21, CN) every step, as the other fields (was 48)
 DSTEPS = [h for h in STEPS if h <= DER_MAX_STEP] if DER else []
@@ -164,7 +167,8 @@ MS2KT = 1.943844
 data = {name: np.full((NS,) + GRID, np.nan, dtype=np.float32) for name, *_ in VARS if name not in llj.NAMES}
 LLJP = {}      # (2026-12-08) llj.NAMES -> packed arrays [step][...] (filled in lljs())
 LLJAX = None   # (2026-12-08) the jet core lines per step (world set only) -> <out>/llj.json
-ddata = {name: np.full((len(DSTEPS),) + GRID, np.nan, dtype=np.float32) for name, *_ in DVARS}
+ddata = {name: np.full((len(DSTEPS),) + GRID, np.nan, dtype=np.float32) for name, *_ in DVARS if name[:2] != "tr"}   # (2026-12-16) the turbulence fields: DPACK
+DPACK = {name: np.full((len(DSTEPS),) + GRID, 255, dtype=np.uint8) for name, *_ in DVARS if name not in ddata}
 elev = np.zeros(GRID, dtype=np.float32)       # model ground height, m (ECMWF orography)
 have_elev = False
 
@@ -367,7 +371,8 @@ def ecmwf():
             j = DSTEPS.index(STEPS[k])
             ddata["icg"][j], ddata["icgb"][j], ddata["icgt"][j] = icing_turb.icing(L, elev, data["t2"][k], data["cape"][k], per3h("tp"), per3h("sf"),
                                                                                    data["lcc"][k], data["mcc"][k], LATG, RES)
-            ddata["trb"][j], ddata["trbb"][j], ddata["trbt"][j] = icing_turb.turbulence(L, elev, data["u10"][k], data["v10"][k], data["gust"][k], LATG, RES)
+            for _n, _a in icing_turb.turbulence_layers(L, elev, data["u10"][k], data["v10"][k], data["gust"][k], LATG, RES).items():
+                DPACK[_n][j] = pack(_n, "u1", 2.0 if _n[-1] in "bt" and len(_n) == 4 else 1.0, 0.0, "lin", _a)
             ddata["fzl"][j] = icing_turb.freezing_level(L, elev, data["t2"][k])
             wnose[k] = icing_turb.warm_nose(L, elev, data["t2"][k])
         except Exception as e:
@@ -391,10 +396,11 @@ def ecmwf():
             prev = cur
     # (2026-11-21) freezing rain / drizzle icing is worked out in icing_turb.icing now (it gets the 3 h precipitation)
     if DSTEPS:
+        trbf = lambda j: np.where(DPACK["trb"][j] == 255, np.nan, DPACK["trb"][j]).astype(np.float32)
         nd = sum(1 for j in range(len(DSTEPS)) if not np.isnan(ddata["icg"][j]).all()); j4 = min(4, len(DSTEPS) - 1)
         log("icing / turbulence for", nd, "of", len(DSTEPS), "steps; MOD+ icing share at step %d: %.3f, MOD+ turbulence: %.3f" % (
-            DSTEPS[j4], float(np.nanmean((ddata["icg"][j4] % 4) >= 2)), float(np.nanmean((ddata["trb"][j4] % 4) >= 2))))
-        ic, tr = ddata["icg"][j4], ddata["trb"][j4]
+            DSTEPS[j4], float(np.nanmean((ddata["icg"][j4] % 4) >= 2)), float(np.nanmean((trbf(j4) % 4) >= 2))))
+        ic, tr = ddata["icg"][j4], trbf(j4)
         log("  icing by type (MOD+): RIME %.3f MXD %.3f CLR %.3f" % tuple(float(np.nanmean((ic % 4 >= 2) & (ic // 4 == t))) for t in (0, 1, 2)))
         log("  icing MOD %.3f SEV %.3f | turbulence by cause (MOD+): MECH %.3f LEE %.3f WS %.3f CAT %.3f, SEV %.3f | land 30-60N MOD+ icing %.3f turb %.3f" % (
             float(np.nanmean(ic % 4 == 2)), float(np.nanmean(ic % 4 == 3)),
@@ -502,7 +508,7 @@ def write_tiles(run, gfs_cycle):
     ng = 0; gtotal = 0
     if DSTEPS and not NINE:
         os.makedirs(OUT + "/g", exist_ok=True)
-        dpacked = {name: pack(name, dt_, sc, off, tr, ddata[name]) for name, dt_, sc, off, tr in DVARS}
+        dpacked = {name: DPACK[name] if name in DPACK else pack(name, dt_, sc, off, tr, ddata[name]) for name, dt_, sc, off, tr in DVARS}
         for lat0 in range(-90, 90, TILE):
             r_top = int(round((90 - (lat0 + TILE)) / RES))
             rows = np.clip(np.arange(r_top, r_top + TP), 0, NLAT - 1)

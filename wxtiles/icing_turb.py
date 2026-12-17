@@ -54,7 +54,11 @@ humidity and lift interpolated between the levels):
 TURBULENCE:
   MECH  - over land, surface wind >= 25 kt or gusts >= 35 kt (SEV: sustained >= 35 kt - the MOIP rule - or gusts >= 50);
           over water MOD from 35 kt, SEV from 45 kt sustained (2026-11-30, Turbulence MOIP 2024): surface to 3,000 ft above it
-  LEE   - mountain waves: ground >= 800 m and 700 hPa wind >= 40 kt (SEV >= 60 kt): surface to 5,000 ft above 700 hPa
+  LEE   - mountain waves (the pages label it MTW): (2026-12-16, CN; was: ground >= 800 m and 700 hPa wind >= 40 kt, which the
+          high Plains met too) all of: a real barrier - terrain 500 m or more above the lowest ground around the point, its top
+          >= 800 m, at the point or within 100 km UPWIND of it; the wind ACROSS the ridge at ridge-top level (700 hPa, 850 hPa
+          for tops under 1,200 m) >= 40 kt, SEV >= 60; that wind not weaker at the next level up (>= 90 %); a stable layer just
+          above the ridge top (lapse rate <= 6 C/km): surface to 5,000 ft above that level. See terrain() and MTW below
   WS    - vertical wind shear between two levels (925 - 500 hPa): MOD >= 8 kt / 1,000 ft, SEV >= 12
   CAT   - 500 - 250 hPa: shear MOD >= 10 / SEV >= 14 kt per 1,000 ft, or the Ellrod index (shear x deformation)
           MOD >= 12, SEV >= 20 (x 1e-7 s-2)
@@ -64,6 +68,10 @@ TURBULENCE:
   (2026-11-30) scale: the terrain slope (orographic lift) and the wind deformation (Ellrod) are taken from fields smoothed
           to about 0.25 deg on finer grids (RDPS 0.1 deg), so the limits above - tuned on ECMWF 0.25 deg - mean the same
           on both models
+  (2026-12-16, CN) kept as THREE layers per point, never joined with each other (a surface MECH layer and a jet CAT layer were
+          saved as one layer, surface to FL340): trl = surface-based (MECH, LEE), trm = shear aloft below FL180 (WS),
+          trh = FL180 and above (CAT). Inside each, layers of the same cause are joined only when they touch. trb (the old
+          field) = the most severe of the three, for pages that do not know the new ones
 FREEZING LEVEL: the lowest height where the temperature drops to 0 C (0 = below freezing at the surface).
 
 Output per grid point (the most severe layer): intensity 0-3 + 4 x type / cause, base and top in hundreds of feet ASL.
@@ -72,6 +80,10 @@ import numpy as np
 
 ICG_TYPES = ["RIME", "MXD", "CLR"]                 # icg = intensity + 4 * type
 TRB_CAUSES = ["", "MECH", "LEE", "WS", "CAT"]      # trb = intensity + 4 * cause
+# (2026-12-16) mountain waves - tune here: barrier height and top (m), how far upwind it may be (km), cross-ridge wind (kt), ridge-top
+# level split (m), share of the wind kept at the next level up, the lapse rate of the stable layer (C/km)
+MTW = dict(barrier=500.0, top=800.0, reach=100.0, around=50.0, mod=40.0, sev=60.0, low_top=1200.0, keep=0.9, lapse=6.0)
+TRB_SPLIT = 18000 * 0.3048                         # FL180: CAT starts here, WS ends here
 M2HFT = 3.28084 / 100.0                            # metres -> hundreds of feet
 FT = 0.3048
 ILEV = [1000, 925, 850, 700, 600, 500, 400]   # (2026-11-21) + 400 hPa: icing up to ~FL240, as on the GFA
@@ -411,20 +423,104 @@ def _deformation(u, v, lat, res_deg):
     return np.hypot(du_dx - dv_dy, dv_dx + du_dy)
 
 
-def turbulence(L, elev, u10, v10, gust, lat, res_deg):
-    """(code, base, top): code = intensity + 4 * cause, base / top hundreds of ft ASL."""
-    shape = elev.shape
-    best = np.zeros(shape, dtype=np.int8); cause = np.zeros(shape, dtype=np.int8)
-    base = np.zeros(shape, dtype=np.float32); top = np.zeros(shape, dtype=np.float32)
+NDIR = 16
 
-    def put(inten, cz, lo_m, hi_m):
-        nonlocal best, cause, base, top
+
+def terrain(elev, lat, res_deg):
+    """(2026-12-16, CN) what the mountain-wave rule needs to know about the ground - the same for every time step. elev: one
+    continuous grid (rows north -> south; wrapped in longitude when it goes round the world). Returns a dict of arrays:
+      H[k], top[k]  for a wind coming FROM direction k (k x 22.5 deg, counted from east towards north): the barrier height (the
+                    highest ground at the point or up to MTW["reach"] km upwind, less the lowest ground within MTW["around"] km)
+                    and the height of its top, m
+      jxx, jxy, jyy the ridge direction: the mean of grad h x grad h around the point, divided by its largest eigenvalue, so that
+                    sqrt(V . J . V) is the wind across the ridge (the whole wind where the hills have no direction)"""
+    e = _coarse(np.nan_to_num(np.asarray(elev, np.float32)), res_deg).astype(np.float32)
+    e = np.maximum(e, 0.0)
+    nr, nc = e.shape; wrap = nc * res_deg >= 359.0
+    lat2 = np.broadcast_to(lat, e.shape); cosl = np.maximum(np.cos(np.radians(lat2)), 0.1)
+    rr = np.arange(nr)[:, None]; cc = np.arange(nc)[None, :]
+    km = 111.2 * res_deg
+
+    def at(a, k, d):   # the field d km away in direction k
+        th = 2 * np.pi * k / NDIR
+        r = np.clip(np.rint(rr - d * np.sin(th) / km), 0, nr - 1).astype(np.int32)
+        c = np.rint(cc + d * np.cos(th) / (km * cosl)).astype(np.int32)
+        c = c % nc if wrap else np.clip(c, 0, nc - 1)
+        return a[np.broadcast_to(r, e.shape), c]
+
+    step = 25.0
+    near = np.arange(step, MTW["around"] + 1, step); far = np.arange(step, MTW["reach"] + 1, step)
+    low = e.copy()
+    for k in range(NDIR):
+        for d in near: low = np.minimum(low, at(e, k, d))
+    H = np.zeros((NDIR,) + e.shape, np.float32); top = np.zeros_like(H)
+    for k in range(NDIR):
+        t = e.copy()
+        for d in far: t = np.maximum(t, at(e, k, d))
+        top[k] = t; H[k] = t - low
+    dy = R_EARTH * np.radians(res_deg); dx = np.maximum(dy * cosl, 1000.0)
+    gx = np.gradient(e, axis=1) / dx; gy = -np.gradient(e, axis=0) / dy
+    J = []
+    for a in (gx * gx, gx * gy, gy * gy):
+        t = a.copy(); n = 1
+        for k in range(NDIR):
+            for d in near: t = t + at(a, k, d); n += 1
+        J.append(t / n)
+    xx, xy, yy = J
+    lam = (xx + yy) / 2 + np.sqrt(((xx - yy) / 2) ** 2 + xy ** 2)
+    ok = lam > 1e-10; lam = np.where(ok, lam, 1.0)
+    return {"H": H, "top": top, "jxx": np.where(ok, xx / lam, 1.0).astype(np.float32), "jxy": np.where(ok, xy / lam, 0.0).astype(np.float32),
+            "jyy": np.where(ok, yy / lam, 1.0).astype(np.float32)}
+
+
+_TER = {}
+
+
+def _terrain_cached(elev, lat, res_deg):
+    key = (elev.shape, float(np.nansum(np.abs(elev), dtype=np.float64)), res_deg)
+    if key not in _TER: ter = terrain(elev, lat, res_deg); _TER.clear(); _TER[key] = ter; return ter
+    return _TER[key]
+
+
+def _mountain_wave(L, ter):
+    """-> (intensity 0 / 2 / 3, top of the layer m) - see LEE in the notes above."""
+    c = MTW; shape = ter["jxx"].shape
+    need = [("u", p) for p in (850, 700, 500)] + [("gh", p) for p in (850, 700, 600, 500)] + [("t", p) for p in (850, 700, 600, 500)]
+    if any(k not in L for k in need): return np.zeros(shape, np.int8), np.zeros(shape, np.float32)
+    cross = lambda u, v: np.sqrt(np.maximum(u * u * ter["jxx"] + 2 * u * v * ter["jxy"] + v * v * ter["jyy"], 0))
+    lapse = lambda a, b: (L[("t", a)] - L[("t", b)]) / np.maximum((L[("gh", b)] - L[("gh", a)]) / 1000.0, 0.1)
+    inten = np.zeros(shape, np.int8); ztop = np.zeros(shape, np.float32)
+    for lev, up, lays, high in ((850, 700, ((850, 700), (700, 600)), False), (700, 500, ((700, 600), (600, 500)), True)):
+        u, v = np.nan_to_num(L[("u", lev)]), np.nan_to_num(L[("v", lev)])
+        k = np.rint(np.arctan2(-v, -u) / (2 * np.pi / NDIR)).astype(np.int32) % NDIR   # where the wind comes from
+        H = np.take_along_axis(ter["H"], k[None], axis=0)[0]; top = np.take_along_axis(ter["top"], k[None], axis=0)[0]
+        w = cross(u, v); w2 = cross(np.nan_to_num(L[("u", up)]), np.nan_to_num(L[("v", up)]))
+        stable = np.minimum(lapse(*lays[0]), lapse(*lays[1])) <= c["lapse"]
+        ok = (H >= c["barrier"]) & (top >= c["top"]) & ((top >= c["low_top"]) == high) & (w2 >= c["keep"] * w) & stable
+        i = np.where(ok & (w >= c["sev"]), 3, np.where(ok & (w >= c["mod"]), 2, 0))
+        ztop = np.where(i > inten, L[("gh", lev)] + 1524.0, ztop); inten = np.maximum(inten, i)
+    return inten.astype(np.int8), ztop.astype(np.float32)
+
+
+TRB_KEYS = ["trl", "trm", "trh"]   # surface-based (MECH / LEE), shear aloft below FL180 (WS), FL180 and above (CAT)
+
+
+def turbulence_layers(L, elev, u10, v10, gust, lat, res_deg, ter=None):
+    """(2026-12-16, CN) the three layers, each on its own: {name: code, name + "b": base, name + "t": top} for trl / trm / trh, and
+    trb / trbb / trbt = the most severe of them (on a tie the lowest). code = intensity + 4 * cause, base / top hundreds of ft ASL.
+    ter: terrain() of this grid (None: worked out here, once)."""
+    shape = elev.shape
+    S = {k: [np.zeros(shape, np.int8), np.zeros(shape, np.int8), np.zeros(shape, np.float32), np.zeros(shape, np.float32)] for k in TRB_KEYS}
+
+    def put(k, inten, cz, lo_m, hi_m):
+        best, cause, base, top = S[k]
         inten = np.asarray(inten, dtype=np.int8)
-        new = inten > best
         same = (inten == best) & (inten > 0)
-        best = np.where(new, inten, best); cause = np.where(new, cz, cause)
-        base = np.where(new, lo_m, np.where(same, np.minimum(base, lo_m), base))
-        top = np.where(new, hi_m, np.where(same, np.maximum(top, hi_m), top))
+        touch = same & (cause == cz) & (lo_m <= top + 1.0) & (hi_m >= base - 1.0)                # the same cause, touching: one layer
+        new = (inten > best) | (same & ~touch & ((hi_m - lo_m) > (top - base)))                   # more severe, or as severe and deeper
+        S[k] = [np.where(new, inten, best), np.where(new, cz, cause),
+                np.where(new, lo_m, np.where(touch, np.minimum(base, lo_m), base)).astype(np.float32),
+                np.where(new, hi_m, np.where(touch, np.maximum(top, hi_m), top)).astype(np.float32)]
 
     # mechanical
     w10 = np.hypot(np.nan_to_num(u10), np.nan_to_num(v10)); g = np.nan_to_num(gust)
@@ -432,12 +528,10 @@ def turbulence(L, elev, u10, v10, gust, lat, res_deg):
     # (2026-11-30, Turbulence MOIP 2024) land: SEV from 35 kt sustained (or gusts >= 50); water: MOD from 35 kt, SEV from 45 kt
     mech = np.where(land, np.where((w10 >= 35) | (g >= 50), 3, np.where((w10 >= 25) | (g >= 35), 2, 0)),
                     np.where(w10 >= 45, 3, np.where(w10 >= 35, 2, 0)))
-    put(mech, 1, elev * 0, elev + 914.0)
+    put("trl", mech, 1, elev * 0, elev + 914.0)
     # mountain waves
-    if ("u", 700) in L:
-        w7 = np.hypot(L[("u", 700)], L[("v", 700)])
-        lee = np.where(elev >= 800, np.where(w7 >= 60, 3, np.where(w7 >= 40, 2, 0)), 0)
-        put(lee, 2, elev * 0, L[("gh", 700)] + 1524.0)
+    lee, ltop = _mountain_wave(L, ter if ter is not None else _terrain_cached(elev, lat, res_deg))
+    put("trl", lee, 2, elev * 0, ltop)
     # shear and CAT between neighbouring levels
     for a, b in zip(TLEV[:-1], TLEV[1:]):
         za, zb = L[("gh", a)], L[("gh", b)]
@@ -466,6 +560,21 @@ def turbulence(L, elev, u10, v10, gust, lat, res_deg):
             # (2026-11-24) Ellrod: SEV from 30 (was 20) and only where the layer is not very stable (Ri < 2) - on the
             # 23-24 Nov GFAs the Ellrod index made most of the SEV CAT, the GFA had MOD CAT there
             inten = np.maximum(inten, np.where(ri < 2.0, np.where(ti >= 30, 3, np.where(ti >= 12, 2, 0)), 0))
-        put(np.where(ok, inten, 0), cz, za, zb)
-    code = np.where(best > 0, best + 4 * cause, 0)
-    return code.astype(np.float32), np.where(best > 0, np.maximum(base, 0) * M2HFT, 0).astype(np.float32), np.where(best > 0, top * M2HFT, 0).astype(np.float32)
+        if cz == 3: lo_, hi_ = np.minimum(za, TRB_SPLIT - 300.0), np.minimum(zb, TRB_SPLIT)   # shear aloft: ends at FL180
+        else: lo_, hi_ = np.maximum(za, TRB_SPLIT), np.maximum(zb, TRB_SPLIT + 300.0)            # CAT: starts at FL180
+        put("trm" if cz == 3 else "trh", np.where(ok, inten, 0), cz, lo_, hi_)
+    out = {}; bi = np.zeros(shape, np.int8)
+    for n in ("trb", "trbb", "trbt"): out[n] = np.zeros(shape, np.float32)
+    for k in TRB_KEYS:
+        best, cause, base, top = S[k]; on = best > 0
+        out[k] = np.where(on, best + 4 * cause, 0).astype(np.float32)
+        out[k + "b"] = np.where(on, np.maximum(base, 0) * M2HFT, 0).astype(np.float32); out[k + "t"] = np.where(on, top * M2HFT, 0).astype(np.float32)
+        m = best > bi; bi = np.where(m, best, bi)
+        for a, b in (("trb", k), ("trbb", k + "b"), ("trbt", k + "t")): out[a] = np.where(m, out[b], out[a]).astype(np.float32)
+    return out
+
+
+def turbulence(L, elev, u10, v10, gust, lat, res_deg, ter=None):
+    """(code, base, top) of the most severe layer (the old call)."""
+    o = turbulence_layers(L, elev, u10, v10, gust, lat, res_deg, ter)
+    return o["trb"], o["trbb"], o["trbt"]
