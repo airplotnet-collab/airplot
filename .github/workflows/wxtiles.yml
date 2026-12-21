@@ -64,6 +64,14 @@ jobs:
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
         run: python wxtiles/upload_r2.py site/wx wx
 
+      - name: The GitHub Pages copy without the small tiles
+        if: github.ref == 'refs/heads/main'
+        # (2026-12-21, CN) the small tiles (s/) are on R2 only: GitHub Pages has a 1 GB limit. Its meta.json does not list them, so a page
+        # that falls back to the Pages copy reads the full tiles there
+        run: |
+          rm -rf site/wx/s
+          python -c "import json; p='site/wx/meta.json'; m=json.load(open(p)); m.pop('small', None); json.dump(m, open(p, 'w'))"
+
       - name: Upload Pages artifact
         if: github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@v3

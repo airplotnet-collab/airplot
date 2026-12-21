@@ -546,6 +546,24 @@ def write_tiles(run, gfs_cycle):
             json.dump({"run": meta["run"], "made": meta["made"], "steps": STEPS, "axes": LLJAX,
                        "note": "low-level jet core lines (llj.py): per step a list of {k: core speed kt, p: [lat, lon, ...] upstream to downstream}"}, f, separators=(",", ":"))
         log("llj.json", round(os.path.getsize(OUT + "/llj.json") / 1e3), "kB,", sum(len(a) for a in LLJAX), "jet core lines")
+    # (2026-12-21, CN) the small tiles for the GFA weather / isobars / total cloud (small_tiles.py): only their variables, 11 steps (30 h) a file
+    if not EXT and os.environ.get("WX_SMALL", "1") == "1":
+        try:
+            import small_tiles
+            if NINE:
+                get = lambda nm, k0, k1, tl: packed[nm][k0:k1 + 1, TILES9.index(tl)]
+                ev = lambda tl: elev_p[TILES9.index(tl)] if have_elev else None
+                tls = TILES9
+            else:
+                def ix(tl):
+                    la0, lo0 = tl; r_top = int(round((90 - (la0 + TILE)) / RES)); c0 = int(round((lo0 + 180) / RES))
+                    return np.clip(np.arange(r_top, r_top + TP), 0, NLAT - 1), (np.arange(c0, c0 + TP)) % NLON
+                get = lambda nm, k0, k1, tl: packed[nm][np.ix_(np.arange(k0, k1 + 1), *ix(tl))]
+                ev = lambda tl: elev_p[np.ix_(*ix(tl))] if have_elev else None
+                tls = [(la, lo) for la in range(-90, 90, TILE) for lo in range(-180, 180, TILE)]
+            meta["small"] = small_tiles.write(OUT, VARS, MISSING, get, ev, tls, NS, 10, TP, RES, log=log)
+        except Exception as e:
+            log("small tiles failed (the pages read the full tiles):", repr(e))
     with open(OUT + "/meta.json", "w") as f:
         json.dump(meta, f)
     log("tiles", n, "total", round(total / 1e6, 1), "MB")
